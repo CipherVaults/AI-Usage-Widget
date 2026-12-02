@@ -260,8 +260,8 @@
                           HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,4,4"
                           IsHitTestVisible="False" />
                 </Border>
-                <TextBlock x:Name="Status" VerticalAlignment="Center" FontSize="10" Foreground="#A0A6B0"
-                           TextTrimming="CharacterEllipsis" ToolTip="Checks every 3 minutes, when a quota window resets, or when you refresh (F5)." />
+                <TextBlock x:Name="Status" VerticalAlignment="Center" FontSize="11" Foreground="#A0A6B0"
+                           TextTrimming="CharacterEllipsis" />
             </DockPanel>
         </Border>
     </Grid>

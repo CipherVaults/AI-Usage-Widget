@@ -1,0 +1,31 @@
+name: Widget Windows preview
+on:
+  push:
+    branches: [blue/widget-quota-clarity]
+
+permissions:
+  contents: read
+
+jobs:
+  windows-preview:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Compile portable Windows prototype
+        shell: powershell
+        run: ./Build.ps1 -Portable
+      - name: Exercise WPF with fake readings and render previews
+        shell: powershell
+        run: |
+          $exe = Get-ChildItem -LiteralPath release -Filter '*.exe'
+          if (@($exe).Count -ne 1) { throw 'Expected one portable executable.' }
+          powershell.exe -NoProfile -STA -File tests/WidgetPresentation.ps1 -Executable $exe.FullName -OutputDirectory preview
+          if ($LASTEXITCODE -ne 0) { throw 'Windows presentation check failed.' }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: widget-wpf-previews
+          path: preview/*.png
+          if-no-files-found: error

@@ -102,6 +102,7 @@ namespace AIUsageWidget
         private System.Drawing.Icon trayIcon;
         private readonly RegisteredWaitHandle activateWait;
         private bool updatesStarted;
+        private DateTimeOffset? lastCompletedCheck;
 
         public AIUsageWidgetWindow(EventWaitHandle activateEvent = null)
         {
@@ -249,6 +250,7 @@ namespace AIUsageWidget
             clock.Tick += (sender, args) =>
             {
                 UpdateResetLabels();
+                UpdateOverview(DateTimeOffset.Now);
                 codexUpdates.Poll();
                 antigravityUpdates.Poll();
                 claudeUpdates.Poll();
@@ -302,7 +304,7 @@ namespace AIUsageWidget
 
         private void RefreshAll()
         {
-            status.Text = "Refreshing quota…";
+            UpdateOverview(DateTimeOffset.Now);
             codexUpdates.Refresh();
             antigravityUpdates.Refresh();
             claudeUpdates.Refresh();
@@ -310,11 +312,35 @@ namespace AIUsageWidget
 
         private void ShowReading(ProviderCard card, QuotaReading reading)
         {
-            if (reading.Pools != null && (card.Latest == null || reading.Updated >= card.Latest.Updated))
-                card.Latest = reading;
-            card.Render(reading.Problem, resets);
+            var now = DateTimeOffset.Now;
+            lastCompletedCheck = now;
+            card.Accept(reading, resets);
             UpdateResetLabels(card);
-            status.Text = "Checked " + DateTimeOffset.Now.ToString("HH:mm:ss", CultureInfo.InvariantCulture);
+            UpdateOverview(now);
+        }
+
+        private void UpdateOverview(DateTimeOffset now)
+        {
+            int current = 0, saved = 0, unavailable = 0, waiting = 0;
+            foreach (var card in new[] { codex, antigravity, claude })
+            {
+                card.UpdateBadge(now);
+                if (!card.HasChecked) waiting++;
+                else if (card.Latest == null) unavailable++;
+                else if (card.IsSavedReading) saved++;
+                else current++;
+            }
+
+            var parts = new List<string>();
+            if (current > 0) parts.Add(current + " current");
+            if (saved > 0) parts.Add(saved + " saved");
+            if (unavailable > 0) parts.Add(unavailable + " unavailable");
+            if (waiting > 0) parts.Add(waiting + " connecting");
+            status.Text = string.Join("  ·  ", parts);
+            status.Foreground = saved + unavailable > 0 ? Amber : Muted;
+            status.ToolTip = (lastCompletedCheck.HasValue
+                ? "Last check completed at " + lastCompletedCheck.Value.ToLocalTime().ToString("HH:mm:ss", CultureInfo.InvariantCulture) + ". "
+                : "") + "A check can fail while an older reading stays visible. Press F5 to check again.";
         }
 
         private void UpdateResetLabels(ProviderCard card = null)
@@ -397,7 +423,13 @@ namespace AIUsageWidget
         private sealed class ProviderCard
         {
             public readonly Border Container;
-            public QuotaReading Latest;
+            public QuotaReading Latest { get; private set; }
+            public bool HasChecked { get; private set; }
+            public bool IsSavedReading { get; private set; }
+            private readonly string providerName;
+            private readonly Border badge;
+            private readonly Brush badgeNormal = BrushFrom("#242730");
+            private readonly Brush badgeWarning = BrushFrom("#35291D");
             private readonly StackPanel body = new StackPanel();
             private readonly TextBlock label;
             private readonly Style quotaBarStyle;
@@ -410,6 +442,7 @@ namespace AIUsageWidget
             public ProviderCard(string name, string accentColor, string headerColor, Style quotaBarStyle,
                 Style headerStyle, bool collapsed, Action save, Brush quotaFill = null)
             {
+                providerName = name;
                 Container = new Border { BorderBrush = BrushFrom("#272A30") };
                 accent = BrushFrom(accentColor);
                 this.quotaFill = quotaFill ?? accent;
@@ -419,8 +452,14 @@ namespace AIUsageWidget
                 var heading = new DockPanel();
                 label = Text("Connecting…", 10, Muted);
                 label.VerticalAlignment = VerticalAlignment.Center;
-                DockPanel.SetDock(label, Dock.Right);
-                heading.Children.Add(label);
+                badge = new Border
+                {
+                    Background = badgeNormal, CornerRadius = new CornerRadius(5),
+                    Padding = new Thickness(6, 1, 6, 1), Margin = new Thickness(8, 0, 0, 0),
+                    VerticalAlignment = VerticalAlignment.Center, Child = label
+                };
+                DockPanel.SetDock(badge, Dock.Right);
+                heading.Children.Add(badge);
                 var title = Text(name, 13, accent);
                 title.FontWeight = FontWeights.SemiBold;
                 heading.Children.Add(title);
@@ -432,7 +471,7 @@ namespace AIUsageWidget
                     Foreground = accent,
                     IsChecked = !collapsed
                 };
-                AutomationProperties.SetName(toggle, "Show or hide " + name + " quota");
+                UpdateBadge(DateTimeOffset.Now);
                 content.Children.Add(toggle);
                 body.Margin = new Thickness(28, 0, 14, 8);
                 content.Children.Add(body);
@@ -446,23 +485,48 @@ namespace AIUsageWidget
                 toggle.ToolTip = IsCollapsed ? "Show quota" : "Hide quota";
             }
 
-            public void Render(string problem, List<ResetLabel> resets)
+            public void UpdateBadge(DateTimeOffset now)
             {
+                string state;
+                if (!HasChecked) state = "Connecting";
+                else if (Latest == null) state = "Unavailable";
+                else
+                {
+                    var age = now - Latest.Updated;
+                    var relative = age.TotalDays >= 1 ? (int)age.TotalDays + "d ago" :
+                        age.TotalHours >= 1 ? (int)age.TotalHours + "h ago" :
+                        age.TotalMinutes >= 1 ? (int)age.TotalMinutes + "m ago" : "just now";
+                    state = (IsSavedReading ? "Saved · " : "") + relative;
+                }
+                var warning = HasChecked && (Latest == null || IsSavedReading);
+                if (label.Text == state) return;
+                label.Text = state;
+                label.Foreground = warning ? Amber : Latest == null ? Muted : accent;
+                badge.Background = warning ? badgeWarning : badgeNormal;
+                AutomationProperties.SetName(toggle, "Show or hide " + providerName + " quota. " + state);
+            }
+
+            public void Accept(QuotaReading reading, List<ResetLabel> resets)
+            {
+                HasChecked = true;
+                var problem = reading.Problem;
+                if (problem == null && reading.Pools == null)
+                    problem = "No quota data was returned.";
+                if (problem == null && (Latest == null || reading.Updated >= Latest.Updated))
+                    Latest = reading;
+                IsSavedReading = problem != null && Latest != null;
                 resets.RemoveAll(reset => reset.Owner == this);
                 body.Children.Clear();
-                label.Text = problem == null ? "Updated" : Latest == null ? "Unavailable" : "Stale";
-                label.Foreground = problem == null ? accent : Amber;
-                label.ToolTip = Latest == null ? null : "Last reading " + Latest.Updated.ToLocalTime().ToString("MMM d, HH:mm:ss");
+                badge.ToolTip = Latest == null ? problem : "Last successful reading: " +
+                    Latest.Updated.ToLocalTime().ToString("MMM d, HH:mm:ss", CultureInfo.InvariantCulture);
                 if (Latest != null)
                 {
                     foreach (var pool in Latest.Pools)
-                        AddPool(pool, problem != null, resets);
+                        AddPool(pool, IsSavedReading, resets);
                 }
                 if (problem != null)
                 {
-                    var message = Latest == null ? problem :
-                        "Last reading " + Latest.Updated.ToLocalTime().ToString("MMM d, HH:mm") + ". " + problem;
-                    var warning = Text(message, 11, Muted);
+                    var warning = Text(IsSavedReading ? "Showing saved quota. Reset times hidden. " + problem : problem, 11, Muted);
                     warning.Margin = new Thickness(0, 4, 0, 0);
                     warning.TextWrapping = TextWrapping.Wrap;
                     body.Children.Add(warning);
@@ -503,7 +567,7 @@ namespace AIUsageWidget
                 var color = stale ? Muted : window.Remaining <= 10 ? Red : window.Remaining <= 25 ? Amber : quotaFill;
                 var gauge = new ProgressBar { Style = quotaBarStyle, Maximum = 100, Value = window.Remaining, Foreground = color };
                 Grid.SetColumn(gauge, 1);
-                AutomationProperties.SetName(gauge, (pool == null ? "" : pool + " ") + window.Label + " remaining " + percentage);
+                AutomationProperties.SetName(gauge, (pool == null ? "" : pool + " ") + window.Label + " remaining " + percentage + (stale ? ", saved reading" : ""));
                 row.Children.Add(gauge);
 
                 var remaining = Text(percentage, 12, stale || window.Remaining <= 25 ? color : null);
@@ -516,17 +580,17 @@ namespace AIUsageWidget
 
                 if (window.Reset.HasValue || window.ResetDescription != null)
                 {
-                    var time = Text(window.Reset.HasValue ? "" : "—", 10, Muted);
+                    var time = Text(window.Reset.HasValue && !stale ? "" : "—", 10, Muted);
                     time.TextAlignment = TextAlignment.Right;
                     time.VerticalAlignment = VerticalAlignment.Center;
                     time.TextTrimming = TextTrimming.CharacterEllipsis;
                     time.Margin = new Thickness(8, 0, 0, 0);
-                    time.ToolTip = window.Reset.HasValue
+                    time.ToolTip = stale ? "Reset time hidden until quota refreshes." : window.Reset.HasValue
                         ? "Resets " + window.Reset.Value.ToLocalTime().ToString("ddd, MMM d 'at' h:mm tt")
                         : window.ResetDescription;
                     Grid.SetColumn(time, 3);
                     row.Children.Add(time);
-                    if (window.Reset.HasValue)
+                    if (window.Reset.HasValue && !stale)
                         resets.Add(new ResetLabel { Text = time, At = window.Reset.Value, Owner = this });
                 }
                 return row;
