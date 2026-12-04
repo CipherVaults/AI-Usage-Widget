@@ -24,8 +24,8 @@ Stop getting blindsided mid-task by a 5-hour rolling cap or weekly limit. AI Usa
   - **Claude:** Reads 5-hour session, weekly all-models, and model-scoped limits (e.g., Sonnet/Opus) via Claude Code `/usage` (with automatic fallback to your local `.claude.json` cache when offline).
 - **Live Reset Countdowns & Visual Warnings**
   - Color-coded progress bars (accent → amber at ≤ 25% → red at ≤ 10%) with per-window countdown timers and exact local reset timestamps on hover.
-- **Two-Second Quota Refresh**
-  - Checks each provider and updates the countdowns every two seconds, including while the widget is in the tray. Each provider has one request in flight at a time, and failed checks retry with exponential backoff (`5s`–`60s`). Use the Refresh button or `F5` to retry immediately.
+- **Live Countdown, Bounded Polling**
+  - Updates countdowns every two seconds and checks each provider 30 seconds after its last successful check, including while the widget is in the tray. Each provider has one request in flight at a time, and failed checks retry with exponential backoff (`5s`–`60s`). Use the Refresh button or `F5` to retry immediately.
 - **Unobtrusive Desktop UX**
   - Frameless dark-mode UI with drag-to-move, pin always-on-top, collapsible provider cards, resizable dimensions with **Fit height to content**, **Close to tray**, single-instance restore on relaunch, and persistent window settings.
 - **Installer & Portable Editions**
@@ -40,16 +40,20 @@ Grab the latest release from [**Releases**](https://github.com/CipherVaults/AI-U
 
 | Edition | File | Best For |
 | :--- | :--- | :--- |
-| **Windows Installer** | `AI.Usage.Widget.Setup.v1.0.3.exe` | Standard per-user install (`%LOCALAPPDATA%\Programs\AI Usage Widget`) with Start Menu shortcut & clean uninstall/upgrade. |
-| **Portable** | `AI.Usage.Widget.Portable.v1.0.3.exe` | Zero-install single executable; stores settings alongside the `.exe` in `AI Usage Widget.settings.json`. |
+| **Windows Installer** | `AI.Usage.Widget.Setup.v1.0.4.exe` | Standard per-user install (`%LOCALAPPDATA%\Programs\AI Usage Widget`) with Start Menu shortcut & clean uninstall/upgrade. |
+| **Portable** | `AI.Usage.Widget.Portable.v1.0.4.exe` | Zero-install single executable; stores settings alongside the `.exe` in `AI Usage Widget.settings.json`. |
+
+### Upgrade or uninstall
+
+Exit the widget from the tray before upgrading. Setup removes the previous installed version before installing the new one and keeps your widget settings. A normal uninstall from **Settings → Apps → Installed apps** removes the installed app, shortcuts, its Windows entry and widget-owned settings. It leaves Claude, Codex, Antigravity, any portable copy, and unrelated files alone.
 
 ### Verify Download Integrity (SHA-256)
 
 Every release includes `.sha256` checksum files. Verify in PowerShell:
 
 ```powershell
-Get-FileHash ".\AI.Usage.Widget.Portable.v1.0.3.exe" -Algorithm SHA256
-Get-Content ".\AI.Usage.Widget.Portable.v1.0.3.exe.sha256"
+Get-FileHash ".\AI.Usage.Widget.Portable.v1.0.4.exe" -Algorithm SHA256
+Get-Content ".\AI.Usage.Widget.Portable.v1.0.4.exe.sha256"
 ```
 
 ---
@@ -72,7 +76,7 @@ AI Usage Widget **never** asks for your API keys, passwords, or OAuth tokens, an
 
 1. **Codex:** Spawns your locally installed `codex.exe app-server --listen stdio://` in an isolated empty working directory and queries `account/rateLimits/read` over local stdin/stdout JSON-RPC.
 2. **Antigravity:** Reads the local daemon descriptor under `%USERPROFILE%\.gemini\antigravity\daemon\hub_*.json`, verifies the owning loopback listener PID (`127.0.0.1`) via `GetExtendedTcpTable` and process validation, and sends a local loopback POST (`AllowAutoRedirect = false`, `Proxy = null`) to `RetrieveUserQuotaSummary`.
-3. **Claude:** Runs your locally installed Claude Code CLI with `--safe-mode --strict-mcp-config --no-session-persistence --print` in an isolated empty working directory, verifies the CLI advertises the built-in `usage` command before submitting `/usage`, and enforces `num_turns == 0` so **zero LLM tokens or messages are consumed**. Falls back to cached utilization in `.claude.json` if the CLI is busy or unavailable.
+3. **Claude:** Runs your locally installed Claude Code CLI with `--safe-mode --strict-mcp-config --no-session-persistence --print` in an isolated empty working directory, verifies the CLI advertises the built-in `usage` command before submitting `/usage`, and enforces `num_turns == 0` so **zero LLM tokens or messages are consumed**. Falls back to cached utilization in `.claude.json` if the CLI is busy or unavailable. A fresh, matching cache can also supply a missing reset time. If Claude does not report a usable reset time, the widget keeps showing usage and displays **Reset N/A** instead of estimating a timer.
 
 ---
 
@@ -103,6 +107,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\Build.ps1 -Portable -Insta
 ```
 
 Outputs are written to `release\` along with `.sha256` checksum files.
+
+---
+
+## Tests and Release Checks
+
+Run `powershell -NoProfile -ExecutionPolicy Bypass -File .\Test.ps1` on Windows. The regression tests use local fixtures and do not require any provider account. Windows CI runs this suite and compiles both desktop editions. See [Windows release checklist](docs/windows-release-checklist.md) for the installed app, signed-in providers, and installer checks that still need a real Windows run.
 
 ---
 

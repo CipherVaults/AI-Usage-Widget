@@ -21,6 +21,9 @@ $outputs = @(
 )
 
 $framework = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319'
+if (!(Test-Path -LiteralPath (Join-Path $framework 'csc.exe'))) {
+    $framework = Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319'
+}
 $wpf = Join-Path $framework 'WPF'
 $compiler = Join-Path $framework 'csc.exe'
 $references = @(

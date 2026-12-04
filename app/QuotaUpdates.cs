@@ -7,6 +7,8 @@ namespace AIUsageWidget
     internal sealed class QuotaUpdates : IDisposable
     {
         private readonly Stopwatch clock = Stopwatch.StartNew();
+        private static readonly TimeSpan SuccessInterval = TimeSpan.FromSeconds(30);
+        private const string UnexpectedFailure = "Quota check failed unexpectedly. Try refreshing.";
         private readonly Func<Task<QuotaReading>> fetch;
         private readonly Action<QuotaReading> show;
         private TimeSpan retryAt;
@@ -34,26 +36,39 @@ namespace AIUsageWidget
             requesting = true;
             try
             {
-                var reading = await fetch();
+                QuotaReading reading;
+                try
+                {
+                    reading = await fetch();
+                }
+                catch (Exception)
+                {
+                    // Provider exceptions can contain account or machine details.
+                    reading = null;
+                }
                 if (disposed)
                     return;
 
-                if (reading != null && reading.Problem == null)
+                if (reading != null && reading.Problem == null && reading.Pools != null && reading.Pools.Count > 0)
                 {
                     retryDelaySeconds = 0;
-                    retryAt = TimeSpan.Zero;
+                    retryAt = clock.Elapsed + SuccessInterval;
                 }
                 else
                 {
                     DelayRetry();
+                    if (reading == null || reading.Problem == null)
+                        reading = new QuotaReading { Problem = UnexpectedFailure };
                 }
-                if (reading != null)
-                    show(reading);
+                show(reading);
             }
             catch (Exception)
             {
                 if (!disposed)
+                {
                     DelayRetry();
+                    Trace.TraceError("Unable to render provider quota.");
+                }
             }
             finally
             {
