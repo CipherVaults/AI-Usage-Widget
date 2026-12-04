@@ -487,7 +487,7 @@ namespace AIUsageWidget
 
             private Grid QuotaRow(string pool, QuotaWindow window, bool stale, List<ResetLabel> resets)
             {
-                var row = new Grid { MinHeight = 23 };
+                var row = new Grid { MinHeight = 23, Background = Brushes.Transparent };
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(59) });
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(46) });
@@ -516,14 +516,18 @@ namespace AIUsageWidget
 
                 if (window.Reset.HasValue || window.ResetDescription != null)
                 {
-                    var time = Text(window.Reset.HasValue ? "" : "—", 10, Muted);
+                    var time = Text(window.Reset.HasValue ? "" : "Reset N/A", 10, Muted);
                     time.TextAlignment = TextAlignment.Right;
                     time.VerticalAlignment = VerticalAlignment.Center;
                     time.TextTrimming = TextTrimming.CharacterEllipsis;
                     time.Margin = new Thickness(8, 0, 0, 0);
-                    time.ToolTip = window.Reset.HasValue
-                        ? "Resets " + window.Reset.Value.ToLocalTime().ToString("ddd, MMM d 'at' h:mm tt")
+                    var detail = window.Reset.HasValue
+                        ? "Resets " + window.Reset.Value.ToLocalTime().ToString("ddd, MMM d 'at' h:mm tt") +
+                            (window.ResetDescription == null ? "" : " (" + window.ResetDescription + ")")
                         : window.ResetDescription;
+                    time.ToolTip = detail;
+                    row.ToolTip = detail;
+                    AutomationProperties.SetName(time, detail);
                     Grid.SetColumn(time, 3);
                     row.Children.Add(time);
                     if (window.Reset.HasValue)

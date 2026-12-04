@@ -22,11 +22,36 @@ namespace AIUsageWidget
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Multiline, RegexTimeout);
         private static readonly Regex ClaudeResets = new Regex(@"\bresets[ \t]+(?<when>[^\r\n]{1,120})",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, RegexTimeout);
-        private static readonly Regex UtcZone = new Regex(@"[ \t]+\((?:UTC|Etc/UTC|GMT)\)\)?[ \t\.]*$",
+        private static readonly Regex ClaudeResetNextLine = new Regex(
+            @"\A\r?\n[ \t]*(?:[-\u2022\u00b7][ \t]*)?resets[ \t]+(?<when>[^\r\n]{1,120})",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, RegexTimeout);
+        private static readonly Regex ClaudeNamedZone = new Regex(
+            @"[ \t]+\((?<zone>[A-Za-z][A-Za-z0-9_+\-/ ]{0,49})\)\)?[ \t.]*$",
+            RegexOptions.CultureInvariant, RegexTimeout);
+        private static readonly Regex ClaudeOffsetZone = new Regex(
+            @"[ \t]+(?:\()?(?:UTC|GMT)?(?<sign>[-+])(?<hour>\d{2}):?(?<minute>\d{2})(?:\))?\)?[ \t.]*$",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, RegexTimeout);
+        private static readonly Regex ClaudeIsoReset = new Regex(
+            @"\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,7})?)?(?:Z|[-+]\d{2}:\d{2})\z",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, RegexTimeout);
+        private static readonly Dictionary<string, string> ClaudeWindowsZones =
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                { "Africa/Cairo", "Egypt Standard Time" },
+                { "America/New_York", "Eastern Standard Time" },
+                { "America/Chicago", "Central Standard Time" },
+                { "America/Denver", "Mountain Standard Time" },
+                { "America/Los_Angeles", "Pacific Standard Time" },
+                { "Europe/London", "GMT Standard Time" },
+                { "Europe/Paris", "Romance Standard Time" },
+                { "Europe/Berlin", "W. Europe Standard Time" },
+                { "Asia/Kolkata", "India Standard Time" },
+                { "Asia/Tokyo", "Tokyo Standard Time" },
+                { "Australia/Sydney", "AUS Eastern Standard Time" }
+            };
         private static readonly string[] ClaudeResetTimeOnlyFormats =
         {
-            "h:mmtt", "htt", "H:mm"
+            "h:mmtt", "h:mm tt", "htt", "h tt", "H:mm"
         };
         private static readonly string[] ClaudeResetFormats =
         {
@@ -39,6 +64,11 @@ namespace AIUsageWidget
             "MMM d, yyyy 'at' h:mmtt", "MMM d, yyyy 'at' htt", "MMM d, yyyy 'at' H:mm",
             "MMM d, yyyy, h:mmtt", "MMM d, yyyy, htt", "MMM d, yyyy, H:mm"
         };
+
+        private static readonly string[] ClaudeResetWithInferredYearFormats =
+            ClaudeResetFormats.Select(format => format + " yyyy").ToArray();
+
+        private const string ClaudeResetUnavailable = "Reset time unavailable";
 
         public static Task<QuotaReading> Claude()
         {
@@ -55,9 +85,14 @@ namespace AIUsageWidget
                     else
                     {
                         var output = ReadClaudeCommand(cli, json);
-                        var pools = ParseClaudeUsageText(output);
+                        var now = DateTimeOffset.UtcNow;
+                        var pools = ParseClaudeUsageText(output, now);
                         if (pools.Count > 0)
-                            return new QuotaReading { Pools = pools, Updated = DateTimeOffset.Now };
+                        {
+                            if (pools.Any(pool => pool.Windows.Any(window => !window.Reset.HasValue)))
+                                FillClaudeMissingResets(pools, ReadClaudeCache(json, problem), now);
+                            return new QuotaReading { Pools = pools, Updated = now };
+                        }
                         if (output != null && (output.IndexOf("/login", StringComparison.OrdinalIgnoreCase) >= 0 ||
                             output.IndexOf("not logged in", StringComparison.OrdinalIgnoreCase) >= 0))
                             problem = "Claude Code reports that it’s signed out. Run /login in Claude Code.";
@@ -161,25 +196,32 @@ namespace AIUsageWidget
             }
         }
 
-        internal static List<QuotaPool> ParseClaudeUsageText(string output)
+        internal static List<QuotaPool> ParseClaudeUsageText(string output, DateTimeOffset now)
         {
+            output = output ?? "";
             var pools = new List<QuotaPool>();
             var main = new QuotaPool();
-            foreach (Match match in ClaudeUsageLine.Matches(output ?? ""))
+            foreach (Match match in ClaudeUsageLine.Matches(output))
             {
                 var used = Number(match.Groups["used"].Value.Replace(',', '.'));
                 if (!used.HasValue)
                     continue;
                 bool weekly = match.Groups["window"].Value.Equals("Current week", StringComparison.OrdinalIgnoreCase);
                 var when = ClaudeResets.Match(match.Value);
+                if (!when.Success)
+                {
+                    int end = match.Index + match.Length;
+                    when = ClaudeResetNextLine.Match(output.Substring(end, Math.Min(256, output.Length - end)));
+                }
                 string resetText = when.Success ? when.Groups["when"].Value.Trim() : null;
-                var reset = ParseClaudeReset(resetText);
+                var reset = ParseClaudeReset(resetText, weekly, now);
                 var window = new QuotaWindow
                 {
                     Label = weekly ? "Weekly" : "5h",
                     Remaining = Percent(100 - used.Value),
                     Reset = reset,
-                    ResetDescription = reset.HasValue || resetText == null ? null : "Resets " + resetText
+                    ResetDescription = reset.HasValue ? null : resetText == null
+                        ? ClaudeResetUnavailable : ClaudeResetUnavailable + ". Claude reports: Resets " + resetText
                 };
                 var model = match.Groups["model"].Value.Trim();
                 if (!weekly || model.Length == 0 || model.Equals("all models", StringComparison.OrdinalIgnoreCase))
@@ -196,35 +238,116 @@ namespace AIUsageWidget
             return pools;
         }
 
-        private static DateTimeOffset? ParseClaudeReset(string value)
+        private static DateTimeOffset? ParseClaudeReset(string value, bool weekly, DateTimeOffset now)
         {
-            if (value == null)
+            if (string.IsNullOrWhiteSpace(value))
                 return null;
-            var zone = UtcZone.Match(value);
-            if (!zone.Success)
-                return null;
-            var timestamp = value.Substring(0, zone.Index);
-            const DateTimeStyles styles = DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal |
-                DateTimeStyles.AllowWhiteSpaces;
-            DateTimeOffset reset;
-            if (DateTimeOffset.TryParseExact(timestamp, ClaudeResetWithYearFormats, CultureInfo.InvariantCulture, styles, out reset))
-                return reset;
-            var now = DateTimeOffset.UtcNow;
-            if (DateTimeOffset.TryParseExact(timestamp, ClaudeResetFormats, CultureInfo.InvariantCulture, styles, out reset))
+            value = value.Trim();
+            var iso = value.TrimEnd(')', '.');
+            DateTimeOffset parsed;
+            if (ClaudeIsoReset.IsMatch(iso) &&
+                DateTimeOffset.TryParse(iso, CultureInfo.InvariantCulture, DateTimeStyles.None, out parsed))
+                return parsed;
+
+            TimeZoneInfo zone;
+            string timestamp;
+            var numeric = ClaudeOffsetZone.Match(value);
+            if (numeric.Success)
             {
-                if (reset < now.AddMonths(-6)) return reset.AddYears(1);
-                if (reset > now.AddMonths(6)) return reset.AddYears(-1);
-                return reset;
+                int hours = int.Parse(numeric.Groups["hour"].Value, CultureInfo.InvariantCulture);
+                int minutes = int.Parse(numeric.Groups["minute"].Value, CultureInfo.InvariantCulture);
+                if (minutes >= 60 || hours > 14 || (hours == 14 && minutes != 0))
+                    return null;
+                var offset = TimeSpan.FromMinutes((numeric.Groups["sign"].Value == "-" ? -1 : 1) * (hours * 60 + minutes));
+                zone = TimeZoneInfo.CreateCustomTimeZone("Claude fixed offset", offset, "Claude fixed offset", "Claude fixed offset");
+                timestamp = value.Substring(0, numeric.Index);
             }
-            DateTime timeOnly;
-            if (DateTime.TryParseExact(timestamp, ClaudeResetTimeOnlyFormats, CultureInfo.InvariantCulture,
-                DateTimeStyles.AllowWhiteSpaces, out timeOnly))
+            else
             {
-                var candidate = new DateTimeOffset(now.Year, now.Month, now.Day,
-                    timeOnly.Hour, timeOnly.Minute, 0, TimeSpan.Zero);
-                return candidate <= now ? candidate.AddDays(1) : candidate;
+                var named = ClaudeNamedZone.Match(value);
+                if (!named.Success)
+                    return null;
+                string id = named.Groups["zone"].Value;
+                if (id.Equals("UTC", StringComparison.OrdinalIgnoreCase) ||
+                    id.Equals("Etc/UTC", StringComparison.OrdinalIgnoreCase) ||
+                    id.Equals("GMT", StringComparison.OrdinalIgnoreCase))
+                    zone = TimeZoneInfo.Utc;
+                else
+                {
+                    string windowsId;
+                    zone = FindClaudeZone(id);
+                    if (zone == null && ClaudeWindowsZones.TryGetValue(id, out windowsId))
+                        zone = FindClaudeZone(windowsId);
+                    if (zone == null)
+                        return null;
+                }
+                timestamp = value.Substring(0, named.Index);
+            }
+
+            var localNow = TimeZoneInfo.ConvertTime(now, zone).DateTime;
+            DateTime wallTime;
+            const DateTimeStyles styles = DateTimeStyles.AllowWhiteSpaces;
+            if (DateTime.TryParseExact(timestamp, ClaudeResetWithYearFormats, CultureInfo.InvariantCulture, styles, out wallTime))
+                return InClaudeZone(wallTime, zone);
+
+            string currentYear = localNow.Year.ToString(CultureInfo.InvariantCulture);
+            if (DateTime.TryParseExact(timestamp + " " + currentYear, ClaudeResetWithInferredYearFormats, CultureInfo.InvariantCulture, styles, out wallTime))
+            {
+                if (wallTime < localNow.AddMonths(-6)) wallTime = wallTime.AddYears(1);
+                else if (wallTime > localNow.AddMonths(6)) wallTime = wallTime.AddYears(-1);
+                return InClaudeZone(wallTime, zone);
+            }
+
+            // A weekday-less time cannot identify a weekly reset.
+            var sessionHorizon = now.AddHours(5).AddMinutes(1);
+            if (!weekly && DateTime.TryParseExact(timestamp, ClaudeResetTimeOnlyFormats, CultureInfo.InvariantCulture, styles, out wallTime))
+            {
+                var localCandidate = localNow.Date.Add(wallTime.TimeOfDay);
+                var candidate = InClaudeZone(localCandidate, zone);
+                if (candidate.HasValue && candidate.Value < now.AddMinutes(-1))
+                    candidate = InClaudeZone(localCandidate.AddDays(1), zone);
+                if (candidate.HasValue && candidate.Value <= sessionHorizon)
+                    return candidate;
             }
             return null;
+        }
+
+        private static TimeZoneInfo FindClaudeZone(string id)
+        {
+            try { return TimeZoneInfo.FindSystemTimeZoneById(id); }
+            catch (TimeZoneNotFoundException) { return null; }
+            catch (InvalidTimeZoneException) { return null; }
+        }
+
+        private static DateTimeOffset? InClaudeZone(DateTime value, TimeZoneInfo zone)
+        {
+            if (zone.IsInvalidTime(value) || zone.IsAmbiguousTime(value))
+                return null;
+            return new DateTimeOffset(value, zone.GetUtcOffset(value));
+        }
+
+        internal static void FillClaudeMissingResets(List<QuotaPool> live, QuotaReading cached, DateTimeOffset now)
+        {
+            if (cached == null || cached.Pools == null || cached.Updated < now.AddMinutes(-15) || cached.Updated > now)
+                return;
+            foreach (var pool in live)
+            {
+                var cachePool = cached.Pools.FirstOrDefault(candidate =>
+                    string.Equals(candidate.Label, pool.Label, StringComparison.OrdinalIgnoreCase));
+                if (cachePool == null)
+                    continue;
+                foreach (var window in pool.Windows.Where(item => !item.Reset.HasValue))
+                {
+                    var matching = cachePool.Windows.FirstOrDefault(item =>
+                        item.Label == window.Label && item.Remaining == window.Remaining &&
+                        item.Reset.HasValue && item.Reset.Value > now);
+                    if (matching != null)
+                    {
+                        window.Reset = matching.Reset;
+                        window.ResetDescription = "From recent Claude cache";
+                    }
+                }
+            }
         }
 
         private static QuotaReading ReadClaudeCache(JavaScriptSerializer json, string problem)
@@ -307,13 +430,24 @@ namespace AIUsageWidget
             var used = Number(Get(data, usageKey));
             if (!used.HasValue)
                 return null;
-            DateTimeOffset reset;
+            var raw = Get(data, "resets_at");
+            var text = Text(raw);
+            DateTimeOffset parsed;
+            long seconds;
+            DateTimeOffset? reset = null;
+            if (text != null && ClaudeIsoReset.IsMatch(text) &&
+                DateTimeOffset.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.None, out parsed))
+                reset = parsed;
+            else if (raw != null && !(raw is string) && !(raw is bool) &&
+                long.TryParse(Convert.ToString(raw, CultureInfo.InvariantCulture), NumberStyles.None,
+                    CultureInfo.InvariantCulture, out seconds) && seconds >= 946684800 && seconds <= 4102444800)
+                reset = UnixEpoch.AddSeconds(seconds);
             return new QuotaWindow
             {
                 Label = label,
                 Remaining = Percent(100 - used.Value),
-                Reset = DateTimeOffset.TryParse(Text(Get(data, "resets_at")), CultureInfo.InvariantCulture,
-                    DateTimeStyles.AssumeUniversal, out reset) ? (DateTimeOffset?)reset : null
+                Reset = reset,
+                ResetDescription = reset.HasValue ? null : ClaudeResetUnavailable
             };
         }
     }

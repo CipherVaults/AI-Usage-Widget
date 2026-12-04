@@ -52,6 +52,11 @@ Source: "..\app\AIUsageWidget.ico"; DestDir: "{app}"; DestName: "AI Usage Widget
 Name: "{userprograms}\AI Usage Widget"; Filename: "{app}\AI Usage Widget.exe"; WorkingDir: "{app}"; IconFilename: "{app}\AI Usage Widget v{#WidgetVersion}.ico"; AppUserModelID: "AIUsageWidget.Desktop"
 Name: "{userdesktop}\AI Usage Widget"; Filename: "{app}\AI Usage Widget.exe"; WorkingDir: "{app}"; IconFilename: "{app}\AI Usage Widget v{#WidgetVersion}.ico"; AppUserModelID: "AIUsageWidget.Desktop"; Tasks: desktopicon
 
+[UninstallDelete]
+; Files, icons, and the Installed Apps entry are removed by Inno's uninstall log.
+; Remove the install directory only when nothing unrelated remains.
+Type: dirifempty; Name: "{app}"
+
 [Run]
 Filename: "{app}\AI Usage Widget.exe"; Description: "Launch AI Usage Widget"; Flags: nowait postinstall skipifsilent
 
@@ -168,7 +173,7 @@ begin
   end;
 
   Log('Uninstalling the previous widget version ' + OldVersion);
-  if not Exec(Uninstaller, '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART', InstallLocation,
+  if not Exec(Uninstaller, '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /KEEPWIDGETDATA', InstallLocation,
     SW_HIDE, ewWaitUntilTerminated, ExitCode) or (ExitCode <> 0) or
     RegKeyExists(HKCU, WidgetUninstallKey) then
   begin
@@ -182,4 +187,57 @@ begin
     Exit;
   end;
   Result := '';
+end;
+
+function KeepWidgetData: Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 1 to ParamCount do
+    if SameText(ParamStr(I), '/KEEPWIDGETDATA') then
+    begin
+      Result := True;
+      Exit;
+    end;
+end;
+
+procedure RemoveWidgetData(const DataDirectory: String);
+var
+  Settings, WorkDirectory, TempSettings: String;
+  Entries: TFindRec;
+begin
+  if not DirExists(DataDirectory) or IsReparsePoint(DataDirectory) then
+    Exit;
+  Settings := AddBackslash(DataDirectory) + 'settings.json';
+  if FileExists(Settings) and not IsReparsePoint(Settings) then
+    if not DeleteFile(Settings) then
+      Log('Unable to remove the widget settings file.');
+  if FindFirst(Settings + '.*.tmp', Entries) then
+  begin
+    try
+      repeat
+        TempSettings := AddBackslash(DataDirectory) + Entries.Name;
+        if ((Entries.Attributes and FILE_ATTRIBUTE_DIRECTORY) = 0) and
+           not IsReparsePoint(TempSettings) then
+          if not DeleteFile(TempSettings) then
+            Log('Unable to remove a temporary widget settings file.');
+      until not FindNext(Entries);
+    finally
+      FindClose(Entries);
+    end;
+  end;
+  WorkDirectory := AddBackslash(DataDirectory) + 'work';
+  if DirExists(WorkDirectory) and not IsReparsePoint(WorkDirectory) then
+    RemoveDir(WorkDirectory);
+  RemoveDir(DataDirectory);
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if (CurUninstallStep = usPostUninstall) and not KeepWidgetData then
+  begin
+    RemoveWidgetData(ExpandConstant('{localappdata}\AIUsageWidget'));
+    RemoveWidgetData(ExpandConstant('{localappdata}\QuotaWidget'));
+  end;
 end;

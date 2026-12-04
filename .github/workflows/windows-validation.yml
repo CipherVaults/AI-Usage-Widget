@@ -1,0 +1,77 @@
+name: Windows validation
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Quota and retry regression tests
+        shell: powershell
+        run: .\Test.ps1
+      - name: Build Windows installer and portable app
+        shell: powershell
+        run: .\Build.ps1 -Portable -Installer
+      - name: Smoke test old-to-new upgrade and full uninstall
+        shell: powershell
+        run: |
+          $old = Join-Path $env:RUNNER_TEMP "AI.Usage.Widget.Setup.v1.0.3.exe"
+          Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/CipherVaults/AI-Usage-Widget/releases/download/v1.0.3/AI.Usage.Widget.Setup.v1.0.3.exe' -OutFile $old
+          if ((Get-FileHash -LiteralPath $old -Algorithm SHA256).Hash -ne '21f40ac25ef0633211e74615306afb37ea2f0419d75b20341bf88c5da7a8c295') { throw 'Previous installer hash mismatch.' }
+          .\tests\Smoke-Installer.ps1 -PreviousSetup $old -NewSetup '.\release\AI Usage Widget Setup v1.0.4.exe'
+      - name: Upload installer logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: installer-smoke-logs
+          path: ${{ runner.temp }}/widget-smoke-logs
+          if-no-files-found: ignore
+      - name: Upload verified build
+        uses: actions/upload-artifact@v4
+        with:
+          name: widget-v1.0.4
+          path: release/
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[release widget v1.0.4]')
+    needs: build-and-test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: widget-v1.0.4
+          path: release
+      - name: Publish the verified installer and portable build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir assets
+          for edition in Setup Portable; do
+            original="release/AI Usage Widget $edition v1.0.4.exe"
+            actual="$(sha256sum "$original" | cut -d' ' -f1)"
+            expected="$(cut -d' ' -f1 "$original.sha256")"
+            test "$actual" = "$expected"
+            name="AI.Usage.Widget.$edition.v1.0.4.exe"
+            cp "$original" "assets/$name"
+            printf '%s *%s\n' "$actual" "$name" > "assets/$name.sha256"
+          done
+          cat > notes.md <<'EOF'
+          - Claude reset countdowns now support more formats. If Claude doesn't provide a usable reset time, the widget shows Reset N/A.
+          - The UI countdown stays live while provider checks run less often. Manual refresh is still available.
+          - Setup removes the old installed version before installing the update, preserving widget settings. A normal uninstall removes the widget's files, settings, shortcuts and Installed Apps entry. Provider apps are untouched.
+          - The Windows build, upgrade, GUI launch and uninstall passed in CI. Live provider accounts were not used in CI.
+          EOF
+          gh release create v1.0.4 assets/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title 'AI Usage Widget v1.0.4' --notes-file notes.md
